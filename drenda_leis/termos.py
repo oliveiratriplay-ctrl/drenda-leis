@@ -163,7 +163,7 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
     N = len(y)
     r = np.random.default_rng(semente)
     perm = r.permutation(N)
-    nc = max(20, N // 3)
+    nc = max(N // 3, min(20, N // 2))   # poucas medidas: separa metade (antes: 20 fixas, e com 20 medidas não sobrava nenhuma)
     ic, ib = perm[:nc], perm[nc:]
     ib_s = ib[:2000]                     # busca em até 2000 medidas
     try:
@@ -203,7 +203,7 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
         if not np.all(np.isfinite(p)): return float('inf')
         return float(np.max(np.abs(p - y[ic]))) / escala
 
-    def arredonda(G, alvo, idx, n_num, sol, rss, exato):
+    def arredonda(G, alvo, idx, n_num, sol, rss, exato, fator=3.0):
         """Fixa coeficientes um a um (o mais certo primeiro) no número simples compatível. Devolve textos ou None."""
         k = len(idx)
         A = G[:, idx]
@@ -219,7 +219,7 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
             se = np.sqrt(np.maximum(np.diag(cov), 0))
             rel = se / (np.abs(sol_l) + 1e-300)
             j = int(np.argmin(rel))
-            tol = (1e-6 * abs(sol_l[j]) + 1e-9 + 3 * se[j]) if exato else 3 * se[j] + 1e-12
+            tol = (1e-6 * abs(sol_l[j]) + 1e-9 + 3 * se[j]) if exato else fator * se[j] + 1e-12
             s = _simples(float(sol_l[j]), tol)
             if s is None:
                 fixos[livres[j]] = (float(sol_l[j]), repr(float(sol_l[j])), False)
@@ -230,16 +230,69 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
 
     cand = []   # (bic, txt, n_termos, reconhecidas)
 
+    def _sk(G, alvo, idx, n_num, sol):
+        """Fração com ruído: a forma multiplicada y·(1+c·d) = soma dá peso maior onde o denominador é grande e puxa os
+        números para longe dos verdadeiros. Repesa cada medida por 1/(1+c·d) e ajusta de novo (iteração de
+        Sanathanan–Koerner): os números convergem para o ajuste do erro de verdade. Devolve (sol, pesos, rss_real) ou None."""
+        den_i_ = [p for p, i in enumerate(idx) if i >= n_num]
+        if not den_i_: return None
+        with np.errstate(all='ignore'):
+            dcols = [-G[:, idx[p]] / alvo for p in den_i_]
+        if not all(np.all(np.isfinite(dc)) for dc in dcols): return None
+        for _ in range(12):
+            den = 1 + sum(sol[p] * dc for p, dc in zip(den_i_, dcols))
+            if np.any(np.abs(den) < 1e-6): return None
+            w = 1.0 / np.abs(den)
+            sol_n, _ = _ajusta(G * w[:, None], alvo * w, idx)
+            fim_ = np.max(np.abs(sol_n - sol)) < 1e-10 * (1 + np.max(np.abs(sol)))
+            sol = sol_n
+            if fim_: break
+        den = 1 + sum(sol[p] * dc for p, dc in zip(den_i_, dcols))
+        if np.any(np.abs(den) < 1e-6): return None
+        num = sum(sol[p] * G[:, i] for p, i in enumerate(idx) if i < n_num)
+        r = alvo - num / den
+        return sol, 1.0 / np.abs(den), float(r @ r)
+
     def tenta(G, alvo, idx, n_num, exato):
         sol, rss = _ajusta(G, alvo, idx)
-        fx = arredonda(G, alvo, idx, n_num, sol, rss, exato)
-        if fx is None: return None
+        if not exato:
+            sk = _sk(G, alvo, idx, n_num, sol)
+            if sk is not None:
+                w = sk[1]
+                G = G * w[:, None]; alvo = alvo * w
+                sol, rss = _ajusta(G, alvo, idx)
         num_i = [i for i in idx if i < n_num]
         den_i = [i - n_num for i in idx if i >= n_num]
-        cn = [fx[p][1] for p, i in enumerate(idx) if i < n_num]
-        cd = [fx[p][1] for p, i in enumerate(idx) if i >= n_num]
-        txt = _texto(lib, num_i, cn, den_i, cd, den_lib)
-        rec = all(f[2] for f in fx)
+
+        def monta(fx):
+            cn = [fx[p][1] for p, i in enumerate(idx) if i < n_num]
+            cd = [fx[p][1] for p, i in enumerate(idx) if i >= n_num]
+            return _texto(lib, num_i, cn, den_i, cd, den_lib), all(f[2] for f in fx), sum(len(f[1]) if f[2] else 40 for f in fx)   # tamanho dos números
+
+        fx = arredonda(G, alvo, idx, n_num, sol, rss, exato)
+        if fx is None: return None
+        txt, rec, nrec = monta(fx)
+        if not exato:
+            # Com ruído a margem de 3 desvios às vezes fixa um número errado primeiro e empurra os outros.
+            # Tenta margens maiores e fica com a versão de números mais simples que não erra mais (nas medidas da
+            # busca) do que o ajuste livre, descontado o custo de ter fixado os números.
+            def rss_txt(t):
+                try:
+                    p = avalia_txt(t, X[ib_s])
+                except Exception:
+                    return float('inf')
+                if not np.all(np.isfinite(p)): return float('inf')
+                return float(np.sum((p - yb) ** 2))
+            m_ = len(yb)
+            livre = float(np.sum((G[:, idx] @ sol - alvo) ** 2))   # erro (já com pesos) do ajuste livre
+            r3 = rss_txt(txt)
+            limite = r3 * (1 + 2.0 * len(idx) / m_)
+            for fator in (5.0, 8.0):
+                fx2 = arredonda(G, alvo, idx, n_num, sol, rss, exato, fator)
+                if fx2 is None: continue
+                t2, rec2, nrec2 = monta(fx2)
+                if nrec2 < nrec and rss_txt(t2) <= limite:
+                    txt, rec, nrec = t2, rec2, nrec2
         return txt, rec, sol
 
     def rss_real(G, n_num, sup, sol, dvals):
@@ -317,7 +370,8 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
             Gv = np.column_stack([Fv] + [-yv_ * v[nb_:] for _, v, _ in dl])
         else:
             dl = []; Gl = Fl; Gv = Fv
-        if Gl.shape[1] >= 0.3 * len(yb): return None
+        # sem ruído a conferência nas medidas separadas (erro < 1e-7) já barra ajuste falso: pode usar quase todas as medidas
+        if Gl.shape[1] >= (0.9 if exato else 0.3) * len(yb): return None
         gn = np.sqrt((Gl * Gl).sum(0)); gn[gn == 0] = 1.0
         sup = list(range(Gl.shape[1]))
         lib_ant, den_ant = lib, den_lib
@@ -343,6 +397,7 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
                     rss_r = rss_real(Gl, nn, sup, sol, [v[:nb_] for _, v, _ in dl] if dl else None)
                     bic = m * math.log(max((rss_r if rss_r is not None else 1e300) / m, 1e-300)) + PENAL * len(sup) * math.log(m)
                     cand.append((bic, tuple(sup), nn, ('L', id(L), implicito)))
+                    if DEPURA and len(sup) <= 7: print('compl', implicito, len(L), round(bic, 1), [(L[i][0] if i < nn else 'y*' + dl[i - nn][0]) for i in sup])
                     cand_libs[('L', id(L), implicito)] = (Gl, L, dl)
                 # tira o termo com menor t (o que menos explica)
                 A = Gl[:, sup]
@@ -387,6 +442,56 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
     if ruido is False:
         return dict(estado='NAO_SEI', motivo='nenhuma soma exata')
     # 3. com ruído: melhor equilíbrio erro x tamanho
+    # 3a. frações com ruído: denominador simples (1 + c·d) e TODAS as combinações pequenas de numerador nas
+    #     bibliotecas pequenas (algébricas). A eliminação para trás e o feixe quase nunca guardam a coluna y·d com ruído.
+    fim_3a = max(t0 + 0.6 * tempo, time.time() + 0.2 * tempo)   # tempo próprio: as buscas exatas podem ter gasto tudo
+    for L in sorted(peq, key=len):
+        if time.time() > fim_3a: break
+        Fall = np.column_stack([v for _, v, _ in L])
+        Fl = Fall[:nb_]
+        nn = Fl.shape[1]
+        dl = [m for m in L if 0 < m[2] <= 2 and '**(-' not in m[0]
+              and not any(k in m[0] for k in ('sin', 'cos', 'exp', 'tanh', 'log', 'sqrt'))][:12]
+        if not dl: continue
+        Gl = np.column_stack([Fl] + [-yb * v[:nb_] for _, v, _ in dl])
+        chave = ('L', id(L), 'frac')
+        cand_libs[chave] = (Gl, L, dl)
+        m = len(yb)
+        dvals = [v[:nb_] for _, v, _ in dl]
+        # 1º passo barato: erro da forma multiplicada pelas equações normais (sem montar previsões);
+        # 2º passo: as melhores combinações recebem o erro de verdade (dividindo) e entram como candidatas.
+        GG_ = Gl.T @ Gl; Gy_ = Gl.T @ yb; yy_ = float(yb @ yb)
+        rapidos = []
+        for kn in range(1, MAX_TERMOS_RUIDO):
+            if math.comb(nn, kn) * len(dl) > 60000 or time.time() > fim_3a: break
+            for kd in range(len(dl)):
+                for comb in itertools.combinations(range(nn), kn):
+                    sup = list(comb) + [nn + kd]
+                    Gs2 = GG_[np.ix_(sup, sup)]
+                    try:
+                        c_ = np.linalg.solve(Gs2, Gy_[sup])
+                    except np.linalg.LinAlgError:
+                        continue
+                    rss_i = yy_ - float(Gy_[sup] @ c_)
+                    rapidos.append((m * math.log(max(rss_i / m, 1e-300)) + PENAL * len(sup) * math.log(m), sup, kd))
+        rapidos.sort(key=lambda z: z[0])
+        if DEPURA: print('3a', nn, len(rapidos), round(time.time() - t0, 2))
+        # o erro da forma multiplicada pesa diferente para cada denominador e tamanho:
+        # guarda as 5 melhores de cada (denominador, número de termos)
+        por_d = {}
+        escolhidos = [sup for _, sup, _ in rapidos] if len(rapidos) <= 6000 else []   # poucas: todas recebem o erro de verdade
+        for b_, sup, kd in (rapidos if not escolhidos else []):
+            ch_ = (kd, len(sup))
+            if por_d.get(ch_, 0) < 5:
+                por_d[ch_] = por_d.get(ch_, 0) + 1; escolhidos.append(sup)
+        for sup in escolhidos:
+            try:
+                sol, rss = _ajusta(Gl, yb, sup)
+            except Exception:
+                continue
+            rr_ = rss_real(Gl, nn, sup, sol, dvals)
+            if rr_ is None: continue
+            cand.append((m * math.log(max(rr_ / m, 1e-300)) + PENAL * len(sup) * math.log(m), tuple(sup), nn, chave))
     for implicito in (False, True):
         for L in peq:
             if time.time() < fim: completo(L, implicito, False)
@@ -396,6 +501,24 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
     if not cand: return dict(estado='NAO_SEI', motivo='sem candidatos')
     cand.sort(key=lambda z: z[0])
     cand = [c for c in cand if len(c[1]) <= MAX_TERMOS_RUIDO]
+    if DEPURA: print('cands', len(cand), round(time.time() - t0, 2))
+    # as 400 melhores frações recebem o erro de verdade já com os números reajustados (Sanathanan–Koerner)
+    novos_c = []
+    for c in [c for c in cand if (c[3] is True or isinstance(c[3], tuple)) and c[2] < (cand_libs[c[3]][0].shape[1] if isinstance(c[3], tuple) else G.shape[1] if G is not None else 0)][:400]:
+        bic, s2, n_num, usa_G = c
+        GG = cand_libs[usa_G][0] if isinstance(usa_G, tuple) else G
+        if not any(i >= n_num for i in s2): continue
+        try:
+            sol0, _ = _ajusta(GG, yb, list(s2))
+            sk = _sk(GG, yb, list(s2), n_num, sol0)
+        except Exception:
+            sk = None
+        if sk is None: continue
+        m = len(yb)
+        novos_c.append((m * math.log(max(sk[2] / m, 1e-300)) + PENAL * len(s2) * math.log(m), s2, n_num, usa_G))
+    if DEPURA and novos_c: print('sk', sorted(novos_c, key=lambda z: z[0])[:3])
+    if novos_c:
+        cand = sorted(cand + novos_c, key=lambda z: z[0])
     for bic, s2, n_num, usa_G in cand[:8]:
         if isinstance(usa_G, tuple):
             GG, L_, dl_ = cand_libs[usa_G]
@@ -408,19 +531,26 @@ def descobrir_termos(X, y, nomes, tempo=10.0, semente=0, ruido=None, max_termos=
         else:
             GG = G if usa_G else F
             out = tenta(GG, yb, list(s2), n_num, False)
-        if not out: continue
+        if not out:
+            if DEPURA: print('rej-tenta', round(bic, 1), s2)
+            continue
         txt, rec, sol = out
         e_sep = erro_sep(txt)
         e_tr = math.sqrt(_ajusta(GG, yb, list(s2))[1] / len(yb))
         sb = sobra_abs(txt, X[ib], y[ib], avalia_txt)
         z = estrutura_abs(txt, X[ib], y[ib], avalia_txt)
+        if DEPURA: print('top', round(bic, 1), txt[:110], 'esep', round(e_sep, 4), 'etr', round(e_tr, 4), 'sb', round(sb, 3), 'z', round(z, 2))
         if z > Z_ESTRUTURA: continue
         if DEPURA: print('cand', round(bic, 1), txt[:80], e_sep, e_tr, sb)
         if not (e_sep < 1.5 * e_tr + 1e-12): continue
         if e_sep > R2_MIN_FALTA * float(np.std(y[ic])): continue   # explica pouco do alvo: não é lei, é chute
         if sb > SOBRA_MAX: continue
+        try:   # ruído estimado com a fórmula de verdade (em fração, o ajuste multiplicado exagera)
+            e_tr_r = float(np.sqrt(np.mean((avalia_txt(txt, X[ib_s]) - yb) ** 2)))
+        except Exception:
+            e_tr_r = e_tr
         return dict(estado='OK', formula=txt, certeza='acho', como='soma de termos com ruído', termos=len(s2),
-                    ruido_estimado=e_tr / escala, erro_nas_medidas_separadas=e_sep / escala, sobra=round(sb, 4),
+                    ruido_estimado=e_tr_r / escala, erro_nas_medidas_separadas=e_sep / escala, sobra=round(sb, 4),
                     constantes_reconhecidas=rec, segundos=round(time.time() - t0, 2))
     return dict(estado='NAO_SEI', motivo='nenhuma soma passou na conferência', segundos=round(time.time() - t0, 2))
 

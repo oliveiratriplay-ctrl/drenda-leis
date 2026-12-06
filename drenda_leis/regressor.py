@@ -2,6 +2,8 @@
 
 fit(X, y): procura a lei (lei.descobrir) dentro de max_time segundos.
 Se a Drenda diz "não sei", o modelo vira a média do treino (um número só) e `sei_` fica False.
+`sei_` só é True quando ela tem certeza ("sei": confere exata em medidas separadas). Com "acho" (achou com ruído
+ou aproximação), `sei_` é False e `certeza_` diz "acho"; a fórmula continua em model_.
 model_: a fórmula em texto compatível com sympy, com os nomes das colunas de X."""
 import re
 
@@ -34,9 +36,11 @@ class DrendaRegressor(RegressorMixin, BaseEstimator):
         self.resultado_ = {k: v for k, v in r.items() if isinstance(v, (str, int, float, bool)) or v is None}
         if r.get("estado") == "OK":
             self.formula_ = r["formula"]
-            self.sei_ = True
+            self.certeza_ = r.get("certeza", "acho")
+            self.sei_ = self.certeza_ == "sei"
         else:
             self.formula_ = repr(float(np.mean(y)))
+            self.certeza_ = "nao_sei"
             self.sei_ = False
         nomes = self.feature_names_
         s = re.sub(r"\bv(\d+)\b", lambda m: nomes[int(m[1])], self.formula_)
