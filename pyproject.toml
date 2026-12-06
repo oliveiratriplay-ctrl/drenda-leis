@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drenda-leis"
+version = "0.1.0"
+authors = [{name = "Matheus Silva", email = "oliveiratriplay@gmail.com"}]
+description = "Motor de descoberta de leis da Drenda One: fórmulas exatas a partir de medidas, sem LLM."
+readme = "README.md"
+requires-python = ">=3.7"
+dependencies = ["numpy", "scikit-learn"]
+license = {text = "MIT"}
+
+[tool.setuptools]
+packages = ["drenda_leis"]
